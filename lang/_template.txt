@@ -558,3 +558,20 @@ Start → End Level =
 Outcome = 
 {hr}%/hr (~{day}%/day) = 
 ~{day}%/day = 
+
+# Low-battery estimates, inferred charging and alert test triggers
+charging (inferred) = 
+Battery almost dead = 
+{name} is at {percent}% — almost dead ({time} left). Charge immediately! = 
+{name} is at {percent}% — almost dead! Charge immediately. = 
+{name} is at {percent}% ({time} left) = 
+{name} is at {percent}% ({time} remaining) = 
+Charging detected = 
+{name} appears to be plugged in and charging ({percent}%). = 
+Check charging cable = 
+{name} disconnected while charging ({percent}%). Check the cable or port. = 
+{name} disconnected while charging. Check the cable or port. = 
+Infer charging (no hardware flag) = 
+Test alerts = 
+Test 15% alert (estimate & sound) = 
+Test 5% alert (almost dead) = 

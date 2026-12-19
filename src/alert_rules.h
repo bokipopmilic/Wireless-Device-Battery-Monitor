@@ -3,11 +3,14 @@
 // No HID access, Windows dependencies, timers or disk/network writes.
 #include "devices.h"
 
+#include <cstdint>
 #include <map>
 #include <string>
 
 namespace alerts {
-constexpr int kDefaultThreshold = 20;
+constexpr int kDefaultThreshold = 15;
+constexpr int kDefaultLowCooldownSec = 600;
+constexpr int kDefaultEmergencyCooldownSec = 180;
 constexpr int kUseDefault = -2;   // no per-device override persisted
 constexpr int kDisabled = -1;     // notifications disabled for this device
 constexpr int kThresholds[] = {5, 10, 15, 20, 25, 30, 35, 40};
@@ -50,23 +53,37 @@ inline bool ShouldNotify(const DeviceStatus& s, int threshold, bool& warned) {
 // and 5%, each once per discharge. Same rules as ShouldNotify: only fresh readings count, charging or a
 // level 10 points above the threshold re-arms all three.
 enum class LowAlert { None, Low, Critical, Emergency };
-struct LowLatch { bool low = false, critical = false, emergency = false; };
+struct LowLatch {
+    bool low = false, critical = false, emergency = false;
+    int64_t lastLowNotifyAt = 0;        // Unix seconds; survives latch re-arm to block spam
+    int64_t lastEmergencyNotifyAt = 0;  // Independent cooldown for 5% emergency alerts
+};
 constexpr int kCriticalLevel = 10, kEmergencyLevel = 5;
 
-inline LowAlert EvaluateLow(const DeviceStatus& s, int threshold, LowLatch& l, bool tiers = true) {
-    if (threshold == kDisabled) { l = {}; return LowAlert::None; }
+inline LowAlert EvaluateLow(const DeviceStatus& s, int threshold, LowLatch& l, bool tiers = true,
+                            int64_t nowSec = 0, int lowCooldownSec = 0, int emergencyCooldownSec = 0) {
+    if (threshold == kDisabled) { l.low = l.critical = l.emergency = false; return LowAlert::None; }
     if (!s.connected || s.asleep || s.percent < 0 || s.percent > 100) return LowAlert::None;
-    if (s.charging || s.percent > threshold + 10) { l = {}; return LowAlert::None; }
+    if (s.charging || s.percent > threshold + 10) { l.low = l.critical = l.emergency = false; return LowAlert::None; }
+    auto coolingDown = [&](int64_t lastAt, int cooldownSec) {
+        return nowSec > 0 && cooldownSec > 0 && lastAt > 0 && (nowSec - lastAt) < cooldownSec;
+    };
     if (tiers && s.percent <= kEmergencyLevel && !l.emergency) {
+        if (coolingDown(l.lastEmergencyNotifyAt, emergencyCooldownSec)) return LowAlert::None;
         l.emergency = l.critical = l.low = true;
+        if (nowSec > 0) l.lastEmergencyNotifyAt = nowSec;
         return LowAlert::Emergency;
     }
     if (tiers && threshold > kCriticalLevel && s.percent <= kCriticalLevel && !l.critical) {
+        if (coolingDown(l.lastLowNotifyAt, lowCooldownSec)) return LowAlert::None;
         l.critical = l.low = true;
+        if (nowSec > 0) l.lastLowNotifyAt = nowSec;
         return LowAlert::Critical;
     }
     if (s.percent <= threshold && !l.low) {
+        if (coolingDown(l.lastLowNotifyAt, lowCooldownSec)) return LowAlert::None;
         l.low = true;
+        if (nowSec > 0) l.lastLowNotifyAt = nowSec;
         return LowAlert::Low;
     }
     return LowAlert::None;

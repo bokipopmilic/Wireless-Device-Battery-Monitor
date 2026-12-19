@@ -10,13 +10,13 @@ int main() {
     std::map<std::wstring, int> prefs;
     const std::wstring mouse = L"mouse:key";
     const std::wstring headset = L"headset:key";
-    assert(EffectiveThreshold(prefs, mouse) == 20);
+    assert(EffectiveThreshold(prefs, mouse) == 15);
     assert(OverrideFor(prefs, mouse) == kUseDefault);
     prefs[mouse] = 30;
     prefs[headset] = kDisabled;
     assert(EffectiveThreshold(prefs, mouse) == 30);
     assert(EffectiveThreshold(prefs, headset) == kDisabled);
-    assert(EffectiveThreshold(prefs, L"other:key") == 20);
+    assert(EffectiveThreshold(prefs, L"other:key") == 15);
     // The global default only applies without an override.
     assert(EffectiveThreshold(prefs, L"other:key", 25) == 25);
     assert(EffectiveThreshold(prefs, L"other:key", kDisabled) == kDisabled);
@@ -152,6 +152,34 @@ int main() {
         ShouldNotifyCharged(d, 96, warned);
         d.charging = true; d.percent = 100; d.asleep = true;
         assert(!ShouldNotifyCharged(d, 99, warned));              // stale reading
+    }
+    {   // Cooldowns: 15% low alert (600 s) and independent 5% emergency alert (180 s)
+        DeviceStatus d;
+        LowLatch l;
+        int64_t t = 1000;
+        // First 15% alert fires and records lastLowNotifyAt
+        d.percent = 15;
+        assert(EvaluateLow(d, 15, l, true, t, 600, 180) == LowAlert::Low);
+        // Re-arm by bouncing above threshold + 10 (e.g. 26%) within cooldown: must NOT spam
+        d.percent = 26;
+        assert(EvaluateLow(d, 15, l, true, t + 60, 600, 180) == LowAlert::None);
+        d.percent = 15;
+        assert(EvaluateLow(d, 15, l, true, t + 120, 600, 180) == LowAlert::None);
+        // 5% emergency alert MUST NOT be blocked by the recent 15% cooldown
+        d.percent = 5;
+        assert(EvaluateLow(d, 15, l, true, t + 130, 600, 180) == LowAlert::Emergency);
+        // Bounce + drop back to 5% within 180 s emergency cooldown: suppressed
+        d.percent = 30;
+        assert(EvaluateLow(d, 15, l, true, t + 150, 600, 180) == LowAlert::None);
+        d.percent = 5;
+        assert(EvaluateLow(d, 15, l, true, t + 200, 600, 180) == LowAlert::None);
+        // After 180 s emergency cooldown elapses, 5% fires again (without latching earlier)
+        assert(EvaluateLow(d, 15, l, true, t + 130 + 180, 600, 180) == LowAlert::Emergency);
+        // After 600 s low cooldown elapses and re-armed, 15% fires again
+        d.percent = 30;
+        assert(EvaluateLow(d, 15, l, true, t + 600, 600, 180) == LowAlert::None);
+        d.percent = 15;
+        assert(EvaluateLow(d, 15, l, true, t + 601, 600, 180) == LowAlert::Low);
     }
 
     std::puts("Smart Battery Alerts policy tests passed");

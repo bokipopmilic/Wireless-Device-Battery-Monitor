@@ -28,6 +28,7 @@
 #include "drivers/hidpp_events.h"
 #include "hid_listener.h"
 #include "alert_rules.h"
+#include "inferred_charging.h"
 #include "voltage_charge.h"
 #include "devices.h"
 #include "drivers/drivers.h"
@@ -228,6 +229,13 @@ constexpr UINT ID_AFTER_APPS = 870, ID_RING_CROWDED = 871;
 // The strip's microphone item reports this id when clicked (devices report 1 + their index).
 constexpr WPARAM kMicClickId = 0x10000;
 constexpr UINT ID_IDLE_OFF = 880, ID_IDLE_FIRST = 881;  // "Disconnect idle Bluetooth controllers": off, controller_idle::kIntervals
+constexpr UINT ID_INFER_CHARGE_OFF = 610, ID_INFER_CHARGE_FIRST = 611;  // "Infer charging (no hardware flag)": off, 60/120/180 s
+constexpr UINT ID_TEST_ALERT_15 = 620, ID_TEST_ALERT_5 = 621;  // "Test alerts": 15% and 5% triggers
+bool g_inferredChargingEnabled = true;
+int g_inferredChargeWindowSec = inferred_charging::kDefaultWindowSec;
+int g_inferredChargeMinRises = inferred_charging::kDefaultMinRises;
+int g_lowAlertCooldownSec = alerts::kDefaultLowCooldownSec;
+int g_emergencyAlertCooldownSec = alerts::kDefaultEmergencyCooldownSec;
 void RefreshSoon(UINT ms);
 bool g_autoDetect = false;  // "Try to read unknown devices": shared protocol families on unclaimed devices (off by default)
 bool g_keepMouseLastKnown = false;  // with "Hide last known", still show mice (menu option, PR #1422)
@@ -260,6 +268,7 @@ struct TrayEntry {
     int missStreak = 0;      // consecutive polls the device was missing from (PR #303)
     bool limitWarned = false;  // "unplug at 80%" already shown during this charge
     bool shortWarned = false;  // "charge today" already shown during this discharge
+    bool inferredCharging = false;  // true while charging is inferred from rising battery readings
     charge::Tracker charge;    // readings of the current charge, for "full in ~40 min"
     std::wstring iconSig;    // what the current icon shows, to avoid needless redraws
     HICON icon = nullptr;
@@ -321,6 +330,7 @@ void CopyText(const std::wstring& text) {
 }
 std::vector<DeviceStatus> g_unsupported;  // seen wireless mice / keyboards without a battery driver, menu only (PR #2463)
 std::map<std::wstring, alerts::LowLatch> g_alertLatches;  // survive transient removal of a device
+std::map<std::wstring, inferred_charging::State> g_inferredCharging;  // inferred charging state by device key
 bool g_alertIconAdded = false;  // short-lived tray icon for widget-mode notifications
 bool g_placeholder = false;
 HICON g_placeholderIcon = nullptr;
@@ -568,6 +578,20 @@ bool LoadBoolSetting(const wchar_t* name, bool defaultVal) {
 
 void SaveBoolSetting(const wchar_t* name, bool on) {
     DWORD v = on ? 1 : 0;
+    RegSetKeyValueW(HKEY_CURRENT_USER, kSettingsKey, name, REG_DWORD, &v, sizeof(v));
+}
+
+int LoadDwordSetting(const wchar_t* name, int defaultVal, int minVal, int maxVal) {
+    DWORD v = 0, sz = sizeof(v);
+    if (RegGetValueW(HKEY_CURRENT_USER, kSettingsKey, name, RRF_RT_REG_DWORD, nullptr, &v, &sz) != ERROR_SUCCESS)
+        return defaultVal;
+    int val = (int)v;
+    if (val < minVal || val > maxVal) return defaultVal;
+    return val;
+}
+
+void SaveDwordSetting(const wchar_t* name, int val) {
+    DWORD v = (DWORD)val;
     RegSetKeyValueW(HKEY_CURRENT_USER, kSettingsKey, name, REG_DWORD, &v, sizeof(v));
 }
 
@@ -941,6 +965,7 @@ std::wstring StatusText(const TrayEntry& e) {
     else t = T(L"unknown");
     if (!s.detail.empty() && s.percent >= 0) t += L" (" + s.detail + L")";
     if (s.full || (s.charging && s.percent >= 100)) t += std::wstring(L", ") + T(L"fully charged");
+    else if (s.charging && e.inferredCharging) t += std::wstring(L", ") + T(L"charging (inferred)");
     else if (int mins = s.charging ? charge::MinutesToFull(e.charge, (int64_t)time(nullptr)) : -1; mins > 0)
         t += std::wstring(L", ") + T(L"charging") + L", " + TF(L"full in {time}", { { L"time", ApproxMinutes(mins) } });
     else if (s.charging) t += std::wstring(L", ") + T(L"charging");
@@ -1006,26 +1031,82 @@ void TrayDelete(UINT uid) {
     Shell_NotifyIconW(NIM_DELETE, &nid);
 }
 
-void ShowNotification(TrayEntry& e, const std::wstring& title, const std::wstring& message) {
+void ShowNotification(TrayEntry& e, const std::wstring& title, const std::wstring& message, DWORD infoFlags = NIIF_WARNING) {
     if (!g_useWidget && e.added) {
-        TrayCall(NIM_MODIFY, e.uid, e.icon, DisplayName(e) + L"\n" + StatusText(e), title.c_str(), message);
+        TrayCall(NIM_MODIFY, e.uid, e.icon, DisplayName(e) + L"\n" + StatusText(e), title.c_str(), message, infoFlags);
         return;
     }
     // Windows notification balloons need a tray icon. Keep a temporary one in widget mode
     // long enough for the shell to display the notification, then remove it.
     if (!g_placeholderIcon) g_placeholderIcon = RenderIcon(L"-", -1, Foreground(), Foreground(), true);
     g_alertIconAdded =
-        TrayShow(g_alertIconAdded, ALERT_ICON_ID, g_placeholderIcon, L"BatteryHub", title.c_str(), message);
+        TrayShow(g_alertIconAdded, ALERT_ICON_ID, g_placeholderIcon, L"BatteryHub", title.c_str(), message, infoFlags);
     if (g_alertIconAdded) SetTimer(g_hwnd, TIMER_ALERT_ICON, 60 * 1000, nullptr);
 }
 
-void ShowBatteryAlert(TrayEntry& e, alerts::LowAlert level) {
-    const wchar_t* title = level == alerts::LowAlert::Emergency ? L"Battery almost empty"
-                         : level == alerts::LowAlert::Critical  ? L"Battery critically low"
-                                                                : L"Low battery";
-    const wchar_t* text = level == alerts::LowAlert::Emergency ? L"{name} is at {percent}%. Charge it now."
-                                                               : L"{name} is at {percent}%";
-    ShowNotification(e, T(title), TF(text, { { L"name", DisplayName(e) }, { L"percent", std::to_wstring(e.st.percent) } }));
+void ShowDeviceNotice(const std::wstring& title, const std::wstring& message, DWORD infoFlags = NIIF_WARNING) {
+    if (!g_placeholderIcon) g_placeholderIcon = RenderIcon(L"-", -1, Foreground(), Foreground(), true);
+    g_alertIconAdded =
+        TrayShow(g_alertIconAdded, ALERT_ICON_ID, g_placeholderIcon, L"BatteryHub", title.c_str(), message, infoFlags);
+    if (g_alertIconAdded) SetTimer(g_hwnd, TIMER_ALERT_ICON, 60 * 1000, nullptr);
+}
+
+std::wstring AlertRemainingText(const std::wstring& key) {
+    std::wstring left = battery_history::RemainingText(key);
+    if (!left.empty()) return left;
+    double rough = battery_history::RoughHoursRemaining(key);
+    if (rough > 0) return battery_history::FormatHours(rough);
+    return L"";
+}
+
+void ShowBatteryAlert(TrayEntry& e, alerts::LowAlert level, const std::wstring& remaining = L"") {
+    const std::wstring name = DisplayName(e);
+    const std::wstring pct = std::to_wstring(e.st.percent);
+    if (level == alerts::LowAlert::Emergency) {
+        std::wstring msg = !remaining.empty()
+            ? TF(L"{name} is at {percent}% — almost dead ({time} left). Charge immediately!",
+                 { { L"name", name }, { L"percent", pct }, { L"time", remaining } })
+            : TF(L"{name} is at {percent}% — almost dead! Charge immediately.",
+                 { { L"name", name }, { L"percent", pct } });
+        ShowNotification(e, T(L"Battery almost dead"), msg, NIIF_ERROR);
+        MessageBeep(MB_ICONHAND);
+        return;
+    }
+    if (level == alerts::LowAlert::Critical) {
+        std::wstring msg = !remaining.empty()
+            ? TF(L"{name} is at {percent}% ({time} left)",
+                 { { L"name", name }, { L"percent", pct }, { L"time", remaining } })
+            : TF(L"{name} is at {percent}%",
+                 { { L"name", name }, { L"percent", pct } });
+        ShowNotification(e, T(L"Battery critically low"), msg, NIIF_WARNING);
+        MessageBeep(MB_ICONEXCLAMATION);
+        return;
+    }
+    std::wstring msg = !remaining.empty()
+        ? TF(L"{name} is at {percent}% ({time} remaining)",
+             { { L"name", name }, { L"percent", pct }, { L"time", remaining } })
+        : TF(L"{name} is at {percent}%",
+             { { L"name", name }, { L"percent", pct } });
+    ShowNotification(e, T(L"Low battery"), msg, NIIF_WARNING);
+    MessageBeep(MB_ICONEXCLAMATION);
+}
+
+void ShowInferredChargingAlert(TrayEntry& e) {
+    ShowNotification(e, T(L"Charging detected"),
+                     TF(L"{name} appears to be plugged in and charging ({percent}%).",
+                        { { L"name", DisplayName(e) }, { L"percent", std::to_wstring(e.st.percent) } }),
+                     NIIF_INFO | NIIF_NOSOUND);
+}
+
+void ShowChargingCableAlert(const std::wstring& name, int percent, TrayEntry* e) {
+    std::wstring msg = percent >= 0
+        ? TF(L"{name} disconnected while charging ({percent}%). Check the cable or port.",
+             { { L"name", name }, { L"percent", std::to_wstring(percent) } })
+        : TF(L"{name} disconnected while charging. Check the cable or port.",
+             { { L"name", name } });
+    if (e) ShowNotification(*e, T(L"Check charging cable"), msg, NIIF_WARNING);
+    else ShowDeviceNotice(T(L"Check charging cable"), msg, NIIF_WARNING);
+    MessageBeep(MB_ICONEXCLAMATION);
 }
 
 void ShowChargedAlert(TrayEntry& e) {
@@ -1784,6 +1865,7 @@ void ForgetDevice(const std::wstring& key) {
     if (o != g_order.end()) { g_order.erase(o); SaveOrder(); }
     if (g_alertOverrides.erase(key)) SaveAlertThresholds();
     g_alertLatches.erase(key);
+    g_inferredCharging.erase(key);
     auto it = g_entries.find(key);
     if (it != g_entries.end()) {
         if (it->second.added) TrayDelete(it->second.uid);
@@ -1858,16 +1940,32 @@ void OnResults(std::vector<DeviceStatus>& results) {
     ULONGLONG tick = GetTickCount64();
     ULONGLONG sampleMs = g_lastPollTick ? std::min<ULONGLONG>(tick - g_lastPollTick, g_pollIntervalMs) : 0;
     g_lastPollTick = tick;
+    const int64_t nowSec = static_cast<int64_t>(time(nullptr));
+    const inferred_charging::Config inferCfg{
+        g_inferredChargingEnabled,
+        g_inferredChargeWindowSec,
+        g_inferredChargeMinRises,
+        inferred_charging::kDefaultStaleTimeoutSec,
+        inferred_charging::kDefaultNotifyCooldownSec
+    };
     for (auto& s : results) {
         auto& e = g_entries[s.key];
         if (!e.uid) {
             e.uid = StableId(s.key);
             if (s.showLastBatteryOffline && s.percent < 0 && g_recordHistory && !device_prefs::BatteryOnly(s.key)) {
-                const auto now = static_cast<int64_t>(time(nullptr));
+                const auto now = nowSec;
                 e.lastPct = battery_history::GetStore().Summarize(s.key, now - battery_history::kRetentionSeconds, now).last;
             }
         }
         const int previousPercent = e.st.connected && !e.st.asleep ? e.st.percent : -1;  // the last fresh reading
+        const int prevKnownPct = e.lastPct >= 0 ? e.lastPct : s.percent;
+        if (g_inferredCharging.size() >= 256 && !g_inferredCharging.count(s.key))
+            g_inferredCharging.erase(g_inferredCharging.begin());
+        inferred_charging::State& infState = g_inferredCharging[s.key];
+        const inferred_charging::Event infEvt = inferred_charging::Observe(infState, s, nowSec, inferCfg);
+        const bool inferredNow = !s.charging && infState.inferredCharging;
+        if (inferredNow) s.charging = true;
+        e.inferredCharging = inferredNow;
         e.st = s;
         if (s.percent >= 0) e.lastPct = s.percent;
         if (reading_freshness::Confirmed(s.percent, s.connected, s.asleep)) e.lastReadingTick = GetTickCount64();
@@ -1878,7 +1976,8 @@ void OnResults(std::vector<DeviceStatus>& results) {
         // Alert latches are kept by stable device key even if the driver briefly stops reporting it.
         alerts::LowLatch& latch = g_alertLatches[s.key];
         alerts::LowAlert low = IsHidden(s.key) ? alerts::LowAlert::None
-                             : alerts::EvaluateLow(s, alerts::EffectiveThreshold(g_alertOverrides, s.key, g_defaultThreshold), latch, g_tieredAlerts);
+                             : alerts::EvaluateLow(s, alerts::EffectiveThreshold(g_alertOverrides, s.key, g_defaultThreshold), latch, g_tieredAlerts,
+                                                   nowSec, g_lowAlertCooldownSec, g_emergencyAlertCooldownSec);
         e.lowWarned = latch.low;
         bool notify = low != alerts::LowAlert::None;
         if (g_alertLatches.size() > 256) g_alertLatches.erase(g_alertLatches.begin());
@@ -1886,9 +1985,9 @@ void OnResults(std::vector<DeviceStatus>& results) {
         const bool batteryOnly = device_prefs::BatteryOnly(s.key);  // nothing recorded or worked out for it
         if (g_recordHistory && !batteryOnly && s.connected && !s.asleep && s.percent >= 0)
             battery_history::Observe(s.key, s.percent, s.charging);
-        if (g_recordHistory && !batteryOnly && !g_demo) battery_intelligence::ObserveDevice(s, (int64_t)time(nullptr));  // charging sessions (PR #3946)
+        if (g_recordHistory && !batteryOnly && !g_demo) battery_intelligence::ObserveDevice(s, nowSec);  // charging sessions (PR #3946)
         bool limit = !IsHidden(s.key) && alerts::ShouldNotifyChargeLimit(s, g_chargeLimit, previousPercent, e.limitWarned);
-        if (s.connected && !s.asleep && !batteryOnly) charge::Observe(e.charge, s.charging, s.percent, (int64_t)time(nullptr));
+        if (s.connected && !s.asleep && !batteryOnly) charge::Observe(e.charge, s.charging, s.percent, nowSec);
         bool shortRuntime = false;
         std::wstring left;
         if (g_shortRuntimeAlert && !batteryOnly && !notify && !IsHidden(s.key) && s.connected && !s.asleep && s.percent >= 0) {
@@ -1902,9 +2001,14 @@ void OnResults(std::vector<DeviceStatus>& results) {
         } else if (s.charging) {
             e.shortWarned = false;
         }
+        const std::wstring lowRemaining = notify && !batteryOnly ? AlertRemainingText(s.key) : L"";
         if (!g_demo && !batteryOnly && (g_trackSince || g_trackAwake)) TrackCharge(e, s, sampleMs);
         ApplyEntry(e);
-        if (notify) ShowBatteryAlert(e, low);
+        if (notify) ShowBatteryAlert(e, low, lowRemaining);
+        else if (infEvt == inferred_charging::Event::DisconnectedWhileCharging && !IsHidden(s.key))
+            ShowChargingCableAlert(DisplayName(e), prevKnownPct, &e);
+        else if (infEvt == inferred_charging::Event::StartedCharging && !IsHidden(s.key))
+            ShowInferredChargingAlert(e);
         else if (charged) ShowChargedAlert(e);
         else if (limit) ShowChargeLimitAlert(e);
         else if (shortRuntime && !left.empty()) ShowShortRuntimeAlert(e, left);
@@ -1934,6 +2038,14 @@ void OnResults(std::vector<DeviceStatus>& results) {
             ApplyEntry(e);
         }
         if (!seen.count(it->first) && !inGrace) {
+            if (auto infIt = g_inferredCharging.find(it->first); infIt != g_inferredCharging.end()) {
+                if (inferred_charging::ObserveDisconnect(infIt->second, nowSec, inferCfg) ==
+                        inferred_charging::Event::DisconnectedWhileCharging &&
+                    !IsHidden(it->first)) {
+                    const int lastPct = it->second.lastPct >= 0 ? it->second.lastPct : it->second.st.percent;
+                    ShowChargingCableAlert(DisplayName(it->second), lastPct, nullptr);
+                }
+            }
             if (it->second.added) TrayDelete(it->second.uid);
             if (it->second.icon) DestroyIcon(it->second.icon);
             it = g_entries.erase(it);
@@ -2164,6 +2276,48 @@ void SetChargeLimit(int limit) {
     DWORD v = (DWORD)limit;
     RegSetKeyValueW(HKEY_CURRENT_USER, kSettingsKey, L"ChargeLimitAlert", REG_DWORD, &v, sizeof(v));
     for (auto& [k, e] : g_entries) e.limitWarned = false;
+}
+
+void SetInferredChargingWindow(int seconds) {
+    if (seconds <= 0) {
+        g_inferredChargingEnabled = false;
+        SaveBoolSetting(L"InferredChargingEnabled", false);
+        for (auto& [k, st] : g_inferredCharging) inferred_charging::ResetCandidate(st);
+        for (auto& [k, e] : g_entries) e.inferredCharging = false;
+        return;
+    }
+    g_inferredChargingEnabled = true;
+    g_inferredChargeWindowSec = inferred_charging::ClampWindowSec(seconds);
+    SaveBoolSetting(L"InferredChargingEnabled", true);
+    SaveDwordSetting(L"InferredChargeWindowSec", g_inferredChargeWindowSec);
+}
+
+void TriggerTestAlert(int percent) {
+    TrayEntry sim;
+    TrayEntry* pick = nullptr;
+    for (auto& [k, e] : g_entries) {
+        if (!e.st.connected || e.st.asleep) continue;
+        if (e.st.kind == DeviceKind::Headset) { pick = &e; break; }
+        if (!pick) pick = &e;
+    }
+    if (pick) {
+        sim.st = pick->st;
+    } else {
+        sim.st.key = L"bt:test-ls220";
+        sim.st.name = L"LS-220 (Test)";
+        sim.st.kind = DeviceKind::Headset;
+        sim.st.via = L"Bluetooth";
+    }
+    sim.st.connected = true;
+    sim.st.asleep = false;
+    sim.st.charging = false;
+    sim.st.full = false;
+    sim.st.percent = percent;
+    sim.added = false;  // never overwrite a real tray icon; use ALERT_ICON_ID
+    std::wstring remaining = pick ? AlertRemainingText(pick->st.key) : L"";
+    if (remaining.empty()) remaining = percent <= alerts::kEmergencyLevel ? L"~20 min" : L"~2 h 15 min";
+    const alerts::LowAlert level = percent <= alerts::kEmergencyLevel ? alerts::LowAlert::Emergency : alerts::LowAlert::Low;
+    ShowBatteryAlert(sim, level, remaining);
 }
 
 // DefaultAlertThreshold: -1 = off; missing or invalid = 20%.
@@ -2863,6 +3017,30 @@ HMENU BuildMenu(MenuIcons& icons, MenuContext& ctx) {
         AppendMenuW(warn, MF_STRING | (g_tieredAlerts ? MF_CHECKED : 0), ID_TIERED_ALERTS, T(L"Warn again at 10% and 5%"));
         AppendMenuW(warn, MF_STRING | (g_shortRuntimeAlert ? MF_CHECKED : 0) | (g_recordHistory ? 0 : MF_GRAYED), ID_SHORT_RUNTIME_ALERT,
                     T(L"Warn when a battery won't last the day"));
+        AppendMenuW(warn, MF_SEPARATOR, 0, nullptr);
+        {
+            HMENU infer = CreatePopupMenu();
+            AppendMenuW(infer, MF_STRING, ID_INFER_CHARGE_OFF, T(L"Off"));
+            AppendMenuW(infer, MF_SEPARATOR, 0, nullptr);
+            UINT inferChecked = ID_INFER_CHARGE_OFF;
+            for (UINT i = 0; i < (UINT)inferred_charging::kWindowOptionCount; i++) {
+                int sec = inferred_charging::kWindowOptions[i];
+                AppendMenuW(infer, MF_STRING, ID_INFER_CHARGE_FIRST + i,
+                            TF(L"{seconds} s", { { L"seconds", std::to_wstring(sec) } }).c_str());
+                if (g_inferredChargingEnabled && g_inferredChargeWindowSec == sec)
+                    inferChecked = ID_INFER_CHARGE_FIRST + i;
+            }
+            CheckMenuRadioItem(infer, ID_INFER_CHARGE_OFF,
+                               ID_INFER_CHARGE_FIRST + (UINT)inferred_charging::kWindowOptionCount - 1,
+                               inferChecked, MF_BYCOMMAND);
+            AppendMenuW(warn, MF_POPUP, (UINT_PTR)infer, T(L"Infer charging (no hardware flag)"));
+        }
+        {
+            HMENU test = CreatePopupMenu();
+            AppendMenuW(test, MF_STRING, ID_TEST_ALERT_15, T(L"Test 15% alert (estimate & sound)"));
+            AppendMenuW(test, MF_STRING, ID_TEST_ALERT_5, T(L"Test 5% alert (almost dead)"));
+            AppendMenuW(warn, MF_POPUP, (UINT_PTR)test, T(L"Test alerts"));
+        }
         AppendMenuW(m, MF_POPUP, (UINT_PTR)warn, T(L"Warn when..."));
         icons.SetLast(m, 0xEA8F);  // Ringer
     }
@@ -3186,6 +3364,9 @@ void RunMenuCommand(UINT cmd, const MenuContext& ctx) {
         case ID_DIM_SLEEPING: SetDimSleeping(!g_dimSleeping); break;
         case ID_RECORD_HISTORY: g_recordHistory = !g_recordHistory; SaveRecordHistory(g_recordHistory); UpdateWidget(); break;
         case ID_LIMIT_OFF: SetChargeLimit(0); break;
+        case ID_INFER_CHARGE_OFF: SetInferredChargingWindow(0); break;
+        case ID_TEST_ALERT_15: TriggerTestAlert(15); break;
+        case ID_TEST_ALERT_5: TriggerTestAlert(5); break;
         case ID_DEFAULT_ALERT_OFF: SetDefaultThreshold(alerts::kDisabled); break;
         case ID_RESET_ALERT_OVERRIDES: ResetAlertOverrides(); break;
         case ID_CLEAR_ALL_HISTORY: ClearAllHistory(); break;
@@ -3316,6 +3497,8 @@ void RunMenuCommand(UINT cmd, const MenuContext& ctx) {
                               nullptr, nullptr, SW_SHOWNORMAL);
             } else if (cmd >= ID_LIMIT_FIRST && cmd < ID_LIMIT_FIRST + (UINT)alerts::kChargeLimitCount) {
                 SetChargeLimit(alerts::kChargeLimits[cmd - ID_LIMIT_FIRST]);
+            } else if (cmd >= ID_INFER_CHARGE_FIRST && cmd < ID_INFER_CHARGE_FIRST + (UINT)inferred_charging::kWindowOptionCount) {
+                SetInferredChargingWindow(inferred_charging::kWindowOptions[cmd - ID_INFER_CHARGE_FIRST]);
             } else if (cmd >= ID_DEFAULT_ALERT_FIRST && cmd < ID_DEFAULT_ALERT_FIRST + (UINT)alerts::kThresholdCount) {
                 SetDefaultThreshold(alerts::kThresholds[cmd - ID_DEFAULT_ALERT_FIRST]);
             } else if (cmd >= ID_POLL_FIRST && cmd < ID_POLL_FIRST + ARRAYSIZE(POLL_SECONDS)) {
@@ -3403,6 +3586,7 @@ bool KeepsMenuOpen(UINT id) {
     switch (id) {
         case ID_AUTOSTART: case ID_HIDE_LAST_KNOWN: case ID_KEEP_MOUSE_LAST_KNOWN: case ID_TRAY_WHEN_EMPTY:
         case ID_SHOW_DISCONNECTED: case ID_DIM_SLEEPING: case ID_RECORD_HISTORY: case ID_LIMIT_OFF:
+        case ID_INFER_CHARGE_OFF:
         case ID_CHARGED_ALERT: case ID_TIERED_ALERTS: case ID_SHORT_RUNTIME_ALERT: case ID_HOVER_CHART:
         case ID_TRACK_SINCE: case ID_TRACK_AWAKE: case ID_TRACK_EMPTY: case ID_ANIMATE_CHARGING:
         case ID_RUNTIME_WIDGET: case ID_WIDGET_BACKGROUND: case ID_MONITOR_ALL: case ID_MONITOR_MAIN: case ID_BRAND_COLORS:
@@ -3418,6 +3602,7 @@ bool KeepsMenuOpen(UINT id) {
     if (id >= ID_DEFAULT_ALERT_FIRST && id < ID_DEFAULT_ALERT_FIRST + (UINT)alerts::kThresholdCount) return true;
     if (id >= ID_POSITION_FIRST && id < ID_POSITION_FIRST + ARRAYSIZE(POSITION_OFFSETS)) return true;  // not "Custom..."
     if (id >= ID_LIMIT_FIRST && id < ID_LIMIT_FIRST + (UINT)alerts::kChargeLimitCount) return true;
+    if (id >= ID_INFER_CHARGE_FIRST && id < ID_INFER_CHARGE_FIRST + (UINT)inferred_charging::kWindowOptionCount) return true;
     if (id >= ID_POLL_FIRST && id < ID_POLL_FIRST + ARRAYSIZE(POLL_SECONDS)) return true;
     if (id >= ID_MONITOR_FIRST && id < ID_MONITOR_FIRST + 31) return true;
     if (id >= ID_HEIGHT_FIRST && id < ID_HEIGHT_FIRST + ARRAYSIZE(HEIGHT_OFFSETS)) return true;
@@ -4189,7 +4374,53 @@ int EventsToConsole(const wchar_t* args) {
     return 0;
 }
 
+LRESULT CALLBACK TestAlertWndProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
+    if (m == WM_TIMER && wp == 1) {
+        KillTimer(h, 1);
+        PostQuitMessage(0);
+        return 0;
+    }
+    return DefWindowProcW(h, m, wp, lp);
+}
+
+int RunTestAlertCli(HINSTANCE inst, int percent) {
+    i18n::Init();
+    g_inst = inst;
+    g_lightTaskbar = ReadLightTaskbar();
+    WNDCLASSEXW wc{ sizeof(wc) };
+    wc.lpfnWndProc = TestAlertWndProc;
+    wc.hInstance = inst;
+    wc.lpszClassName = L"WirelessBatteryTestAlertWnd";
+    RegisterClassExW(&wc);
+    g_hwnd = CreateWindowExW(0, wc.lpszClassName, L"BatteryHub", 0, 0, 0, 0, 0, nullptr, nullptr, inst, nullptr);
+    if (!g_hwnd) return 1;
+    TrayEntry sim;
+    sim.st.key = L"bt:test-ls220";
+    sim.st.name = L"LS-220 (Test)";
+    sim.st.kind = DeviceKind::Headset;
+    sim.st.via = L"Bluetooth";
+    sim.st.connected = true;
+    sim.st.percent = percent;
+    sim.added = false;
+    const alerts::LowAlert level = percent <= alerts::kEmergencyLevel ? alerts::LowAlert::Emergency : alerts::LowAlert::Low;
+    const std::wstring remaining = percent <= alerts::kEmergencyLevel ? L"~20 min" : L"~2 h 15 min";
+    ShowBatteryAlert(sim, level, remaining);
+    SetTimer(g_hwnd, 1, 5000, nullptr);
+    MSG msg;
+    while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+    if (g_alertIconAdded) { TrayDelete(ALERT_ICON_ID); g_alertIconAdded = false; }
+    if (g_placeholderIcon) { DestroyIcon(g_placeholderIcon); g_placeholderIcon = nullptr; }
+    DestroyWindow(g_hwnd);
+    g_hwnd = nullptr;
+    return 0;
+}
+
 int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdLine, int) {
+    if (cmdLine && wcsstr(cmdLine, L"--test-alert-15")) return RunTestAlertCli(inst, 15);
+    if (cmdLine && wcsstr(cmdLine, L"--test-alert-5")) return RunTestAlertCli(inst, 5);
     if (cmdLine && wcsstr(cmdLine, L"--events")) return EventsToConsole(cmdLine);
     if (cmdLine && wcsstr(cmdLine, L"--json")) return ListJson();
     if (cmdLine && wcsstr(cmdLine, L"--help")) {
@@ -4203,6 +4434,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdLine, int) {
                     L"--report-bug Open the \"Report a bug\" window\n"
                     L"--demo   Show sample devices\n"
                     L"--trace  Log every poll to %TEMP%\\wirelessbattery-trace.log\n"
+                    L"--test-alert-15 Show a sample 15% low-battery alert with estimate and sound\n"
+                    L"--test-alert-5  Show a sample 5% urgent alert (almost dead)\n"
                     L"--quit   Quit a running instance",
                     L"BatteryHub", MB_OK | MB_ICONINFORMATION);
         return 0;
@@ -4291,6 +4524,12 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdLine, int) {
     g_shortRuntimeAlert = LoadBoolSetting(L"ShortRuntimeAlert", true);
     g_chargedAlert = LoadBoolSetting(L"ChargedAlert", true);
     g_tieredAlerts = LoadBoolSetting(L"TieredAlerts", true);
+    g_inferredChargingEnabled = LoadBoolSetting(L"InferredChargingEnabled", true);
+    g_inferredChargeWindowSec = LoadDwordSetting(L"InferredChargeWindowSec", inferred_charging::kDefaultWindowSec,
+                                                 inferred_charging::kMinWindowSec, inferred_charging::kMaxWindowSec);
+    g_inferredChargeMinRises = LoadDwordSetting(L"InferredChargeMinRises", inferred_charging::kDefaultMinRises, 1, 5);
+    g_lowAlertCooldownSec = LoadDwordSetting(L"LowAlertCooldownSec", alerts::kDefaultLowCooldownSec, 0, 3600);
+    g_emergencyAlertCooldownSec = LoadDwordSetting(L"EmergencyAlertCooldownSec", alerts::kDefaultEmergencyCooldownSec, 0, 3600);
     g_hoverChart = LoadBoolSetting(L"HoverCardChart", true);
     widget::SetCardChart(g_hoverChart);
     g_trackSince = LoadTrackSince();

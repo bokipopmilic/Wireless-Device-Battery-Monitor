@@ -1,0 +1,62 @@
+# BatteryHub Serbian UI translation (Latin script).
+@code = sr
+@name = Srpski
+
+# Status, menus and notifications
+off / not connected = isključeno / nije povezano
+{percent}% (last known) = {percent}% (poslednje poznato)
+unknown = nepoznato
+charging = puni se
+charging (inferred) = puni se (procenjeno)
+fully charged = potpuno napunjeno
+asleep = u režimu spavanja
+No devices with battery info found = Nije pronađen nijedan uređaj sa podacima o bateriji
+Off = Isključeno
+{seconds} s = {seconds} s
+{minutes} min = {minutes} min
+~{minutes} min = ~{minutes} min
+~{hours} h {minutes} min = ~{hours} h {minutes} min
+{hours} h {minutes} min = {hours} h {minutes} min
+{time} (approx.) = {time} (približno)
+full in {time} = puno za {time}
+
+# Low-battery alerts
+Battery alerts = Upozorenja o bateriji
+Default battery alert = Podrazumevano upozorenje o bateriji
+Use default ({percent}%) = Koristi podrazumevano ({percent}%)
+Use default (off) = Koristi podrazumevano (isključeno)
+Disable notifications = Isključi obaveštenja
+Warn when... = Upozori kada...
+Warn again at 10% and 5% = Upozori ponovo na 10% i 5%
+Warn when a battery won't last the day = Upozori kada baterija neće izdržati dan
+Low battery = Niska baterija
+Battery critically low = Baterija kritično prazna
+Battery almost empty = Baterija skoro prazna
+Battery almost dead = Baterija skoro mrtva
+{name} is at {percent}% = {name} je na {percent}%
+{name} is at {percent}% ({time} remaining) = {name} je na {percent}% (preostalo {time})
+{name} is at {percent}% ({time} left) = {name} je na {percent}% (preostalo {time})
+{name} is at {percent}%. Charge it now. = {name} je na {percent}%. Stavi na punjenje odmah.
+{name} is at {percent}% — almost dead ({time} left). Charge immediately! = {name} je na {percent}% — skoro mrtva (preostalo {time}). Hitno na punjenje!
+{name} is at {percent}% — almost dead! Charge immediately. = {name} je na {percent}% — skoro mrtva! Hitno na punjenje.
+Charge today = Napuni danas
+{name} may run out in {time} = {name} će se verovatno isprazniti za {time}
+
+# Charge notifications and inferred charging
+Notify when fully charged = Obavesti kada je potpuno napunjeno
+Fully charged = Potpuno napunjeno
+{name} is fully charged. = {name} je potpuno napunjeno.
+Notify when charged to (saves the battery) = Obavesti kada se napuni do (čuva bateriju)
+You can unplug it = Možeš da isključiš punjač
+{name} is charged to {percent}%. Stopping around here helps the battery last longer. = {name} je napunjeno na {percent}%. Prekid oko ovog nivoa produžava vek baterije.
+Infer charging (no hardware flag) = Procena punjenja (bez hardverskog signala)
+Charging detected = Detektovano punjenje
+{name} appears to be plugged in and charging ({percent}%). = {name} je verovatno na punjaču i puni se ({percent}%).
+Check charging cable = Proveri kabl/ulaz za punjenje
+{name} disconnected while charging ({percent}%). Check the cable or port. = {name} je prekinulo vezu tokom punjenja ({percent}%). Proveri kabl ili ulaz.
+{name} disconnected while charging. Check the cable or port. = {name} je prekinulo vezu tokom punjenja. Proveri kabl ili ulaz.
+
+# Alert test triggers
+Test alerts = Test upozorenja
+Test 15% alert (estimate & sound) = Test 15% upozorenja (procena i zvuk)
+Test 5% alert (almost dead) = Test 5% upozorenja (skoro mrtva)
