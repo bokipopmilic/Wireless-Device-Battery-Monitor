@@ -60,3 +60,10 @@ Check charging cable = Proveri kabl/ulaz za punjenje
 Test alerts = Test upozorenja
 Test 15% alert (estimate & sound) = Test 15% upozorenja (procena i zvuk)
 Test 5% alert (almost dead) = Test 5% upozorenja (skoro mrtva)
+
+# Optional battery scaling
+{scaled}% (raw {raw}%) = {scaled}% (sirovo {raw}%)
+{scaled}% (raw {raw}%, last known) = {scaled}% (sirovo {raw}%, poslednje poznato)
+Battery scale floor = Skaliranje baterije (donji prag)
+Off (raw %) = Isključeno (sirovi %)
+Raw {percent}% -> 0% = Sirovo {percent}% -> 0%
